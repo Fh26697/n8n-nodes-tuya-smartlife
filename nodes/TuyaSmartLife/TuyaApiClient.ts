@@ -889,15 +889,13 @@ export class TuyaApiClient {
 
   // --- Core request method ---
 
-  // Same as request() but never throws on API-level errors (success:false) — used for endpoint probing
-  private async rawRequest(
+  // Performs one signed round trip. Callers retry on rate-limit responses via signedRequestWithRetry.
+  private async signedAttempt(
     method: string,
     path: string,
     params?: Record<string, string>,
     body?: Record<string, unknown>,
-  ): Promise<any> {
-    await this.refreshTokenIfNeeded();
-
+  ): Promise<{ raw: any; secret: string }> {
     const rid = crypto.randomUUID();
     const sid = '';
     const refreshToken = this.tokenInfo?.refreshToken ?? '';
@@ -933,6 +931,40 @@ export class TuyaApiClient {
     headers['X-sign'] = buildSignature(hashKey, queryEncdata, bodyEncdata, headers);
 
     const raw = await httpRequest(method, this.endpoint + path, headers, actualQueryParams, actualBody);
+    return { raw, secret };
+  }
+
+  // Multiple n8n workflows can call the node within the same second; Tuya answers a
+  // burst like that with success:false + a QPS/degrade message rather than an HTTP
+  // error, so a short backoff-retry clears most of them instead of failing the run.
+  private async signedRequestWithRetry(
+    method: string,
+    path: string,
+    params?: Record<string, string>,
+    body?: Record<string, unknown>,
+  ): Promise<{ raw: any; secret: string }> {
+    const maxAttempts = 3;
+    let last: { raw: any; secret: string };
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      last = await this.signedAttempt(method, path, params, body);
+      if (last.raw.success || attempt >= maxAttempts || !isRateLimited(last.raw)) {
+        return last;
+      }
+      await sleep(400 * attempt);
+    }
+    return last!;
+  }
+
+  // Same as request() but never throws on API-level errors (success:false) — used for endpoint probing
+  private async rawRequest(
+    method: string,
+    path: string,
+    params?: Record<string, string>,
+    body?: Record<string, unknown>,
+  ): Promise<any> {
+    await this.refreshTokenIfNeeded();
+
+    const { raw, secret } = await this.signedRequestWithRetry(method, path, params, body);
 
     if (raw.success && typeof raw.result === 'string' && raw.result.length > 0) {
       try {
@@ -953,41 +985,7 @@ export class TuyaApiClient {
   ): Promise<any> {
     await this.refreshTokenIfNeeded();
 
-    const rid = crypto.randomUUID();
-    const sid = '';
-    const refreshToken = this.tokenInfo?.refreshToken ?? '';
-
-    const md5 = crypto.createHash('md5');
-    md5.update(rid + refreshToken, 'utf8');
-    const hashKey = md5.digest('hex');
-
-    const secret = generateSecret(rid, sid, hashKey);
-
-    let queryEncdata = '';
-    if (params && Object.keys(params).length > 0) {
-      queryEncdata = aesGcmEncrypt(JSON.stringify(params), secret);
-    }
-    const actualQueryParams: Record<string, string> = queryEncdata ? { encdata: queryEncdata } : {};
-
-    let bodyEncdata = '';
-    if (body && Object.keys(body).length > 0) {
-      bodyEncdata = aesGcmEncrypt(JSON.stringify(body), secret);
-    }
-    const actualBody: Record<string, string> = bodyEncdata ? { encdata: bodyEncdata } : {};
-
-    const t = Date.now().toString();
-    const headers: Record<string, string> = {
-      'X-appKey': this.clientId,
-      'X-requestId': rid,
-      'X-sid': sid,
-      'X-time': t,
-    };
-    if (this.tokenInfo?.accessToken) {
-      headers['X-token'] = this.tokenInfo.accessToken;
-    }
-    headers['X-sign'] = buildSignature(hashKey, queryEncdata, bodyEncdata, headers);
-
-    const raw = await httpRequest(method, this.endpoint + path, headers, actualQueryParams, actualBody);
+    const { raw, secret } = await this.signedRequestWithRetry(method, path, params, body);
 
     if (!raw.success) {
       throw new Error(`Tuya API error (${raw.code ?? raw.status ?? '?'}): ${raw.msg ?? raw.message ?? JSON.stringify(raw)}`);
@@ -1008,57 +1006,74 @@ export class TuyaApiClient {
     if (!this.tokenInfo?.refreshToken) return;
     if (this.tokenInfo.expireTime - 60000 > Date.now()) return;
 
-    try {
-      const rid = crypto.randomUUID();
-      const hashKey = crypto.createHash('md5').update(rid + this.tokenInfo.refreshToken, 'utf8').digest('hex');
-      const secret = generateSecret(rid, '', hashKey);
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const rid = crypto.randomUUID();
+        const hashKey = crypto.createHash('md5').update(rid + this.tokenInfo.refreshToken, 'utf8').digest('hex');
+        const secret = generateSecret(rid, '', hashKey);
 
-      const queryEncdata = '';
-      const bodyEncdata = '';
-      const t = Date.now().toString();
-      const headers: Record<string, string> = {
-        'X-appKey': this.clientId,
-        'X-requestId': rid,
-        'X-sid': '',
-        'X-time': t,
-        'X-token': this.tokenInfo.accessToken,
-      };
-      headers['X-sign'] = buildSignature(hashKey, queryEncdata, bodyEncdata, headers);
+        const queryEncdata = '';
+        const bodyEncdata = '';
+        const t = Date.now().toString();
+        const headers: Record<string, string> = {
+          'X-appKey': this.clientId,
+          'X-requestId': rid,
+          'X-sid': '',
+          'X-time': t,
+          'X-token': this.tokenInfo.accessToken,
+        };
+        headers['X-sign'] = buildSignature(hashKey, queryEncdata, bodyEncdata, headers);
 
-      const raw = await httpRequest(
-        'GET',
-        `${this.endpoint}/v1.0/m/token/${this.tokenInfo.refreshToken}`,
-        headers,
-        {},
-        {},
-      );
+        const raw = await httpRequest(
+          'GET',
+          `${this.endpoint}/v1.0/m/token/${this.tokenInfo.refreshToken}`,
+          headers,
+          {},
+          {},
+        );
 
-      if (raw.success && typeof raw.result === 'string') {
-        const r = JSON.parse(aesGcmDecrypt(raw.result, secret));
-        // Tuya's refresh endpoint returns the same field shape as login (snake_case),
-        // so fall back the same way pollLoginResult() does — reading only r.accessToken
-        // left accessToken/refreshToken undefined on refresh, breaking auth after ~2h.
-        const accessToken  = r.access_token  ?? r.accessToken  ?? '';
-        const refreshToken = r.refresh_token ?? r.refreshToken ?? '';
-        if (!accessToken || !refreshToken) {
-          console.warn('[TuyaSmartLife] Token refresh returned an incomplete payload; keeping existing token.', r);
+        if (raw.success && typeof raw.result === 'string') {
+          const r = JSON.parse(aesGcmDecrypt(raw.result, secret));
+          // Tuya's refresh endpoint returns the same field shape as login (snake_case),
+          // so fall back the same way pollLoginResult() does — reading only r.accessToken
+          // left accessToken/refreshToken undefined on refresh, breaking auth after ~2h.
+          const accessToken  = r.access_token  ?? r.accessToken  ?? '';
+          const refreshToken = r.refresh_token ?? r.refreshToken ?? '';
+          if (!accessToken || !refreshToken) {
+            console.warn('[TuyaSmartLife] Token refresh returned an incomplete payload; keeping existing token.', r);
+            return;
+          }
+          this.tokenInfo = {
+            ...this.tokenInfo,
+            accessToken,
+            refreshToken,
+            expireTime: raw.t + (r.expire_time ?? r.expireTime ?? 7200) * 1000,
+            uid: r.uid ?? this.tokenInfo.uid,
+            terminalId: this.tokenInfo.terminalId,
+            endpoint: this.tokenInfo.endpoint,
+            mqttPassword: r.mqttPassword ?? r.mqtt_password ?? r.pushToken ?? r.push_token ?? this.tokenInfo.mqttPassword,
+          };
           return;
         }
-        this.tokenInfo = {
-          ...this.tokenInfo,
-          accessToken,
-          refreshToken,
-          expireTime: raw.t + (r.expire_time ?? r.expireTime ?? 7200) * 1000,
-          uid: r.uid ?? this.tokenInfo.uid,
-          terminalId: this.tokenInfo.terminalId,
-          endpoint: this.tokenInfo.endpoint,
-          mqttPassword: r.mqttPassword ?? r.mqtt_password ?? r.pushToken ?? r.push_token ?? this.tokenInfo.mqttPassword,
-        };
-      } else {
+
+        // Several workflows can trigger a refresh within the same second; Tuya's per-app
+        // QPS limit rejects the burst rather than queuing it, so back off and retry
+        // before giving up and letting the run continue on a token that's about to expire.
+        if (isRateLimited(raw) && attempt < maxAttempts) {
+          await sleep(400 * attempt);
+          continue;
+        }
         console.warn(`[TuyaSmartLife] Token refresh failed (${raw.code ?? '?'}): ${raw.msg ?? 'unknown error'}. Keeping existing token.`);
+        return;
+      } catch (e: any) {
+        if (attempt < maxAttempts) {
+          await sleep(400 * attempt);
+          continue;
+        }
+        console.warn('[TuyaSmartLife] Token refresh threw an error; continuing with existing token.', e?.message ?? e);
+        return;
       }
-    } catch (e: any) {
-      console.warn('[TuyaSmartLife] Token refresh threw an error; continuing with existing token.', e?.message ?? e);
     }
   }
 }
@@ -1227,4 +1242,12 @@ function plainRequest(method: string, url: string, jsonBody?: object): Promise<a
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Tuya throttles the app-key's requests/sec; with several n8n workflows hitting the
+// node close together this shows up as success:false with a QPS/degrade message
+// rather than an HTTP status — worth a short backoff-retry instead of failing outright.
+function isRateLimited(raw: any): boolean {
+  const msg = String(raw?.msg ?? '').toUpperCase();
+  return msg.includes('QPS') || msg.includes('FREQUENTLY') || msg.includes('TOO MANY') || msg.includes('DEGRADE');
 }
