@@ -96,6 +96,15 @@ export class TuyaApiClient {
   private endpoint: string;
   private clientId: string;
 
+  // Dedups concurrent token refreshes across every Tuya node execution running in this
+  // n8n process. Many scheduled workflows can each notice "token about to expire" within
+  // the same tick and, being separate TuyaApiClient instances, would otherwise all fire
+  // their own refresh call — Tuya's per-app QPS limit rejects that burst outright, and
+  // since Tuya rotates the refresh token on use, every request after the first is invalid
+  // anyway. Only the first caller for a given clientId actually calls Tuya; the rest await
+  // that same in-flight refresh and adopt its result.
+  private static refreshInFlight = new Map<string, Promise<Partial<TokenInfo> | null>>();
+
   constructor(clientId: string, tokenInfo?: TokenInfo) {
     this.clientId = clientId;
     this.tokenInfo = tokenInfo ?? null;
@@ -1004,13 +1013,35 @@ export class TuyaApiClient {
 
   private async refreshTokenIfNeeded(): Promise<void> {
     if (!this.tokenInfo?.refreshToken) return;
-    if (this.tokenInfo.expireTime - 60000 > Date.now()) return;
+    // Refresh well ahead of expiry (not just the last 60s) so a slow/rate-limited
+    // refresh has room to retry before the token is actually rejected by Tuya.
+    if (this.tokenInfo.expireTime - 5 * 60_000 > Date.now()) return;
 
+    let inFlight = TuyaApiClient.refreshInFlight.get(this.clientId);
+    if (!inFlight) {
+      inFlight = this.performRefresh(this.tokenInfo.refreshToken, this.tokenInfo.accessToken);
+      TuyaApiClient.refreshInFlight.set(this.clientId, inFlight);
+      inFlight.finally(() => {
+        if (TuyaApiClient.refreshInFlight.get(this.clientId) === inFlight) {
+          TuyaApiClient.refreshInFlight.delete(this.clientId);
+        }
+      });
+    }
+
+    const refreshed = await inFlight;
+    if (refreshed) {
+      this.tokenInfo = { ...this.tokenInfo, ...refreshed };
+    }
+  }
+
+  // Performs the actual refresh call. Shared via refreshInFlight so concurrent executions
+  // never send more than one refresh request at a time for the same clientId.
+  private async performRefresh(refreshToken: string, accessToken: string): Promise<Partial<TokenInfo> | null> {
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const rid = crypto.randomUUID();
-        const hashKey = crypto.createHash('md5').update(rid + this.tokenInfo.refreshToken, 'utf8').digest('hex');
+        const hashKey = crypto.createHash('md5').update(rid + refreshToken, 'utf8').digest('hex');
         const secret = generateSecret(rid, '', hashKey);
 
         const queryEncdata = '';
@@ -1021,13 +1052,13 @@ export class TuyaApiClient {
           'X-requestId': rid,
           'X-sid': '',
           'X-time': t,
-          'X-token': this.tokenInfo.accessToken,
+          'X-token': accessToken,
         };
         headers['X-sign'] = buildSignature(hashKey, queryEncdata, bodyEncdata, headers);
 
         const raw = await httpRequest(
           'GET',
-          `${this.endpoint}/v1.0/m/token/${this.tokenInfo.refreshToken}`,
+          `${this.endpoint}/v1.0/m/token/${refreshToken}`,
           headers,
           {},
           {},
@@ -1038,43 +1069,44 @@ export class TuyaApiClient {
           // Tuya's refresh endpoint returns the same field shape as login (snake_case),
           // so fall back the same way pollLoginResult() does — reading only r.accessToken
           // left accessToken/refreshToken undefined on refresh, breaking auth after ~2h.
-          const accessToken  = r.access_token  ?? r.accessToken  ?? '';
-          const refreshToken = r.refresh_token ?? r.refreshToken ?? '';
-          if (!accessToken || !refreshToken) {
+          const newAccessToken  = r.access_token  ?? r.accessToken  ?? '';
+          const newRefreshToken = r.refresh_token ?? r.refreshToken ?? '';
+          if (!newAccessToken || !newRefreshToken) {
             console.warn('[TuyaSmartLife] Token refresh returned an incomplete payload; keeping existing token.', r);
-            return;
+            return null;
           }
-          this.tokenInfo = {
-            ...this.tokenInfo,
-            accessToken,
-            refreshToken,
+          // Only include fields Tuya actually sent — merged via spread onto the caller's
+          // existing tokenInfo, so an omitted/undefined key here must not clobber it.
+          const result: Partial<TokenInfo> = {
+            accessToken: newAccessToken,
+            refreshToken: newRefreshToken,
             expireTime: raw.t + (r.expire_time ?? r.expireTime ?? 7200) * 1000,
-            uid: r.uid ?? this.tokenInfo.uid,
-            terminalId: this.tokenInfo.terminalId,
-            endpoint: this.tokenInfo.endpoint,
-            mqttPassword: r.mqttPassword ?? r.mqtt_password ?? r.pushToken ?? r.push_token ?? this.tokenInfo.mqttPassword,
           };
-          return;
+          if (r.uid) result.uid = r.uid;
+          const mqttPassword = r.mqttPassword ?? r.mqtt_password ?? r.pushToken ?? r.push_token;
+          if (mqttPassword) result.mqttPassword = mqttPassword;
+          return result;
         }
 
-        // Several workflows can trigger a refresh within the same second; Tuya's per-app
-        // QPS limit rejects the burst rather than queuing it, so back off and retry
-        // before giving up and letting the run continue on a token that's about to expire.
+        // A handful of workflows can still land in the same refresh window; Tuya's
+        // per-app QPS limit rejects a burst rather than queuing it, so back off and
+        // retry before giving up and letting callers continue on the old token.
         if (isRateLimited(raw) && attempt < maxAttempts) {
-          await sleep(400 * attempt);
+          await sleep(500 * attempt);
           continue;
         }
         console.warn(`[TuyaSmartLife] Token refresh failed (${raw.code ?? '?'}): ${raw.msg ?? 'unknown error'}. Keeping existing token.`);
-        return;
+        return null;
       } catch (e: any) {
         if (attempt < maxAttempts) {
-          await sleep(400 * attempt);
+          await sleep(500 * attempt);
           continue;
         }
         console.warn('[TuyaSmartLife] Token refresh threw an error; continuing with existing token.', e?.message ?? e);
-        return;
+        return null;
       }
     }
+    return null;
   }
 }
 
