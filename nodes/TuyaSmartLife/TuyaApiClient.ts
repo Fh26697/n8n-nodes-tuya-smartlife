@@ -1035,17 +1035,30 @@ export class TuyaApiClient {
 
       if (raw.success && typeof raw.result === 'string') {
         const r = JSON.parse(aesGcmDecrypt(raw.result, secret));
+        // Tuya's refresh endpoint returns the same field shape as login (snake_case),
+        // so fall back the same way pollLoginResult() does — reading only r.accessToken
+        // left accessToken/refreshToken undefined on refresh, breaking auth after ~2h.
+        const accessToken  = r.access_token  ?? r.accessToken  ?? '';
+        const refreshToken = r.refresh_token ?? r.refreshToken ?? '';
+        if (!accessToken || !refreshToken) {
+          console.warn('[TuyaSmartLife] Token refresh returned an incomplete payload; keeping existing token.', r);
+          return;
+        }
         this.tokenInfo = {
-          accessToken: r.accessToken,
-          refreshToken: r.refreshToken,
-          expireTime: raw.t + (r.expireTime ?? 7200) * 1000,
+          ...this.tokenInfo,
+          accessToken,
+          refreshToken,
+          expireTime: raw.t + (r.expire_time ?? r.expireTime ?? 7200) * 1000,
           uid: r.uid ?? this.tokenInfo.uid,
           terminalId: this.tokenInfo.terminalId,
           endpoint: this.tokenInfo.endpoint,
+          mqttPassword: r.mqttPassword ?? r.mqtt_password ?? r.pushToken ?? r.push_token ?? this.tokenInfo.mqttPassword,
         };
+      } else {
+        console.warn(`[TuyaSmartLife] Token refresh failed (${raw.code ?? '?'}): ${raw.msg ?? 'unknown error'}. Keeping existing token.`);
       }
-    } catch {
-      // Continue with existing token on refresh failure
+    } catch (e: any) {
+      console.warn('[TuyaSmartLife] Token refresh threw an error; continuing with existing token.', e?.message ?? e);
     }
   }
 }
